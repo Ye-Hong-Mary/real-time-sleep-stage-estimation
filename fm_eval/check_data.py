@@ -1,8 +1,8 @@
 """Day 1 sanity check on raw DREAMT 100 Hz CSVs, run before re-cutting 30 s epochs.
 
 Per subject it reports:
-  - PSG bounds: minutes before the PSG starts (preparation period, labeled W from v2.1 on)
-    and after it stops; minutes of PSG gaps in the middle of the night
+  - PSG span bounds: minutes dropped before (preparation period 'P', or no PSG) and after;
+    minutes of PSG gaps and of leftover 'P' labels in the middle of the night
   - stage counts inside the PSG span, and labels seen in the pre-PSG span
   - NaN fraction per column inside the PSG span (feature_extraction_apnea.py turns any column
     with a NaN into a 0/1 indicator, so this shows which signals get lost)
@@ -50,6 +50,8 @@ def check_subject(path: Path, epoch_sec: float) -> dict:
         "post_psg_min": (len(df) - stop) / FS / 60,
         "psg_hours": (stop - start) / FS / 3600,
         "mid_gap_min": float((~present).sum()) / FS / 60,
+        "P_min_total": float((stage == "P").sum()) / FS / 60,
+        "P_min_inside_span": float((stage[start:stop] == "P").sum()) / FS / 60,
         "pre_psg_labels": ",".join(sorted(set(stage[:start]))) if start else "",
         "purity_offset0": pur[0],
         "best_offset_s": float(offsets[int(np.argmax(pur))]),
@@ -88,12 +90,16 @@ def main() -> None:
 
     print("\n=== summary ===")
     print(f"subjects: {len(res)}  errors: {res['error'].notna().sum() if 'error' in res else 0}")
-    for col in ["psg_hours", "pre_psg_min", "post_psg_min", "mid_gap_min", "dt_median",
+    for col in ["psg_hours", "pre_psg_min", "post_psg_min", "mid_gap_min", "P_min_total", "P_min_inside_span", "dt_median",
                 "purity_offset0", "best_offset_s", "best_purity"]:
         if col in res:
             print(f"{col:>15}: median {res[col].median():.3f}  min {res[col].min():.3f}  max {res[col].max():.3f}")
     if "pre_psg_labels" in res:
-        print("labels seen before PSG start:", res["pre_psg_labels"].value_counts().to_dict())
+        print("labels seen before span start:", res["pre_psg_labels"].value_counts().to_dict())
+    if "error" in res and res["error"].notna().any():
+        print("errors:")
+        for r in res[res["error"].notna()].itertuples():
+            print(f"  {r.sid}: {r.error}")
     stage_cols = sorted(c for c in res.columns if c.startswith("n_") and c != "n_rows")
     print("stage samples inside PSG span:", {c[2:]: int(res[c].sum()) for c in stage_cols})
     nan_cols = sorted(c for c in res.columns if c.startswith("nan_"))

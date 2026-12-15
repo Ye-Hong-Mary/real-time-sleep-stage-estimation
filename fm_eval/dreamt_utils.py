@@ -1,8 +1,8 @@
 """Shared helpers for DREAMT data_100Hz files (used by check_data.py and convert_dreamt_to_hdf5.py).
 
-PSG bounds: from DREAMT v2.1 on, the preparation period ('P') is relabeled 'W' in data_100Hz,
-so it can't be dropped by label. Instead we keep only the span where the PSG is recording,
-detected from the EEG/EOG channels (non-NaN and not flat).
+PSG bounds: keep the span that is scored as sleep and recorded by the PSG:
+  - drop the preparation period, labeled 'P' (EEG is already recording then, so it has to go by label)
+  - drop leading/trailing stretches where the EEG/EOG channels are missing or flat
 """
 from __future__ import annotations
 
@@ -72,12 +72,13 @@ def psg_present_mask(df: pd.DataFrame, win_s: float = 30.0, eps: float = 1e-9) -
 
 
 def psg_bounds(df: pd.DataFrame) -> tuple[int, int]:
-    """[start, stop) row indices of the PSG recording: drops the leading preparation period
-    and any trailing span with no PSG. Gaps in the middle of the night are kept (reported separately)."""
-    present = psg_present_mask(df)
+    """[start, stop) row indices: first to last sample that is both not 'P' and inside PSG recording.
+    Gaps in the middle of the night are kept (reported separately); any 'P' rows left in the middle
+    get label -1 downstream and are dropped from training/evaluation."""
+    present = psg_present_mask(df) & (df["sleep_stage"].to_numpy() != "P")
     idx = np.flatnonzero(present)
     if idx.size == 0:
-        raise ValueError("PSG never detected")
+        raise ValueError("no non-P samples with PSG recording")
     start, stop = int(idx[0]), int(idx[-1]) + 1
     # refine start to the first sample with a finite, changing EEG/EOG value
     cols = [c for c in PSG_DETECT if c in df.columns]
@@ -86,9 +87,13 @@ def psg_bounds(df: pd.DataFrame) -> tuple[int, int]:
     # finite, and either the first finite value after a gap or different from the previous sample
     changing = np.isfinite(head) & (~np.isfinite(prev) | (head != prev))
     first = np.flatnonzero(changing.any(axis=1))
-    if first.size:
+    if first.size and stage_ok(df, start + int(first[0])):
         start += int(first[0])
     return start, stop
+
+
+def stage_ok(df: pd.DataFrame, i: int) -> bool:
+    return df["sleep_stage"].iat[i] != "P"
 
 
 def window_labels(stage: np.ndarray, win_samples: int) -> tuple[np.ndarray, np.ndarray]:
