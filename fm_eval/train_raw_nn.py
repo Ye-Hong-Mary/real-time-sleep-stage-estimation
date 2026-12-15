@@ -122,7 +122,7 @@ def predict_subject(net: Net, x: np.ndarray, context: int, device, enc_batch=256
         xb = torch.from_numpy(x[i:i + enc_batch].astype(np.float32)).to(device)
         embs.append(net.enc(xb))
     e = torch.cat(embs)  # (n, D)
-    if net.model == "cnn":
+    if not hasattr(net, "lstm"):
         return net.head(e).argmax(-1).cpu().numpy()
     preds = []
     for t in range(len(e)):  # exactly `context` epochs ending at t
@@ -138,7 +138,8 @@ def evaluate(net, data, context, device):
         p = predict_subject(net, x, context, device)
         m = y >= 0
         ys.append(y[m]); ps.append(p[m])
-        per_subj[sid] = float(f1_score(y[m], p[m], average="macro", labels=range(5)))
+        # a subject can lack a stage (e.g. no N3): count that stage's F1 as 0 without a warning
+        per_subj[sid] = float(f1_score(y[m], p[m], average="macro", labels=range(5), zero_division=0))
     y, p = np.concatenate(ys), np.concatenate(ps)
     f1s = f1_score(y, p, average=None, labels=range(5))
     return {"macro_f1": float(f1_score(y, p, average="macro", labels=range(5))),
@@ -182,20 +183,29 @@ def main() -> None:
     t0 = time.time()
     data = {k: load_subjects(Path(args.data_dir), list(map(str, split[f"{k}_subjects"])), args.channels, args.label)
             for k in ("train", "val", "test")}
+    inner_sids = split_inner(data, args.inner_frac)
+    in_ch = next(iter(data["train"].values()))[0].shape[1]
+    print(f"[{tag}] device {device} | load {time.time() - t0:.0f}s | channels {in_ch}", flush=True)
+    net = Net(in_ch, args.depth, args.readout, args.model).to(device)
+    fit(net, data, context, args, device, tag, out_dir, rng, inner_sids)
+
+
+def split_inner(data: dict, frac: float) -> list[str]:
+    """Move a fixed share of TRAINING subjects into data["inner"] for early stopping (same subjects every run)."""
     train_sids = sorted(data["train"])
-    n_inner = max(1, int(round(args.inner_frac * len(train_sids))))
-    inner = set(np.random.default_rng(1234).choice(train_sids, size=n_inner, replace=False))  # fixed across runs
-    data["inner"] = {s: data["train"].pop(s) for s in sorted(inner)}
+    n_inner = max(1, int(round(frac * len(train_sids))))
+    inner_sids = sorted(np.random.default_rng(1234).choice(train_sids, size=n_inner, replace=False).tolist())
+    data["inner"] = {s: data["train"].pop(s) for s in inner_sids}
+    return inner_sids
+
+
+def fit(net, data, context, args, device, tag, out_dir, rng, inner_sids) -> dict:
+    """Train with early stopping on data["inner"]; then evaluate val once (printed) and test (saved only)."""
     y_tr = np.concatenate([y[y >= 0] for _, y in data["train"].values()])
     counts = np.bincount(y_tr, minlength=5)
     weights = torch.tensor(counts.sum() / (5 * np.maximum(counts, 1)), dtype=torch.float32, device=device)
-    in_ch = next(iter(data["train"].values()))[0].shape[1]
-    print(f"[{tag}] device {device} | subjects train {len(data['train'])} inner(early stop) {len(data['inner'])} "
-          f"val {len(data['val'])} "
-          f"test {len(data['test'])} | train epochs {len(y_tr)} | channels {in_ch} | load {time.time() - t0:.0f}s",
-          flush=True)
-
-    net = Net(in_ch, args.depth, args.readout, args.model).to(device)
+    print(f"[{tag}] subjects train {len(data['train'])} inner(early stop) {len(data['inner'])} val {len(data['val'])} "
+          f"test {len(data['test'])} | train epochs {len(y_tr)}", flush=True)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     chunks_per_batch = max(1, args.batch_epochs // context)
 
@@ -212,13 +222,13 @@ def main() -> None:
             loss.backward()
             opt.step()
             losses.append(loss.item())
-        inner = evaluate(net, data["inner"], context, device)
-        history.append({"pass": p, "train_loss": float(np.mean(losses)), "inner_macro_f1": inner["macro_f1"],
+        inner_scores = evaluate(net, data["inner"], context, device)
+        history.append({"pass": p, "train_loss": float(np.mean(losses)), "inner_macro_f1": inner_scores["macro_f1"],
                         "seconds": time.time() - t1})
-        print(f"[{tag}] pass {p:2d} loss {np.mean(losses):.4f} inner (early-stop) macro-F1 {inner['macro_f1']:.4f} "
-              f"({time.time() - t1:.0f}s)", flush=True)
-        if inner["macro_f1"] > best:
-            best, bad = inner["macro_f1"], 0
+        print(f"[{tag}] pass {p:2d} loss {np.mean(losses):.4f} inner (early-stop) macro-F1 "
+              f"{inner_scores['macro_f1']:.4f} ({time.time() - t1:.0f}s)", flush=True)
+        if inner_scores["macro_f1"] > best:
+            best, bad = inner_scores["macro_f1"], 0
             best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
             torch.save(best_state, out_dir / "best.pt")
         else:
@@ -229,11 +239,12 @@ def main() -> None:
     net.load_state_dict(best_state)
     val = evaluate(net, data["val"], context, device)
     test = evaluate(net, data["test"], context, device)
-    res = {"args": vars(args), "tag": tag, "best_inner_macro_f1": best, "inner_subjects": sorted(inner),
+    res = {"args": vars(args), "tag": tag, "best_inner_macro_f1": best, "inner_subjects": inner_sids,
            "val": val, "test": test, "history": history}
     (out_dir / "results.json").write_text(json.dumps(res, indent=2))
     print(f"[{tag}] best VAL macro-F1 {val['macro_f1']:.4f} kappa {val['kappa']:.4f} "
           f"per-stage {[round(val[f'f1_{s}'], 3) for s in STAGES]} (test saved in results.json)", flush=True)
+    return res
 
 
 if __name__ == "__main__":
