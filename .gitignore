@@ -98,3 +98,8 @@ docker-compose.yaml
 Dockerfile
 setup.py
 dir-config.yaml
+
+# experiment outputs and Slurm job logs (fm_eval); logs/ keeps a placeholder so the folder exists for sbatch
+fm_eval/out/
+fm_eval/logs/*
+!fm_eval/logs/.gitkeep
