@@ -63,6 +63,8 @@ def main() -> None:
     ap.add_argument("--weight_decay", type=float, default=1e-4)
     ap.add_argument("--inner_frac", type=float, default=0.15)
     ap.add_argument("--subject_norm", default="none", choices=["none", "night", "causal"])
+    ap.add_argument("--norm_keep_raw", default="none", choices=["none", "eeg_eog"],
+                    help="eeg_eog: leave every eeg_*/eog_* feature un-normalized per night")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--threads", type=int, default=None)
     args = ap.parse_args()
@@ -74,7 +76,8 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     context = args.context if args.model == "lstm" else 1
     tag = f"feat{args.model}_{args.channels}" + (f"_ctx{context}" if args.model == "lstm" else "") + \
-        (f"_norm-{args.subject_norm}" if args.subject_norm != "none" else "")
+        (f"_norm-{args.subject_norm}" if args.subject_norm != "none" else "") + \
+        (f"_keep-{args.norm_keep_raw}" if args.subject_norm != "none" and args.norm_keep_raw != "none" else "")
     out_dir = Path(args.out_dir) / tag
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -86,7 +89,7 @@ def main() -> None:
     if args.channels == "psg":
         cols = [c for c in cols if not c.startswith(WEARABLE_PREFIXES)]
 
-    df = subject_normalize(df, cols, args.subject_norm)  # per night, before the global standardization below
+    df = subject_normalize(df, cols, args.subject_norm, args.norm_keep_raw)  # per night, before global standardization
     split = json.loads(Path(args.split_file).read_text())
     groups = {k: set(map(str, split[f"{k}_subjects"])) for k in ("train", "val", "test")}
     X = df[cols].to_numpy(dtype=np.float64)

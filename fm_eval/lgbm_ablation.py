@@ -119,12 +119,16 @@ def tune_params(X: np.ndarray, y: np.ndarray, groups: np.ndarray, n_trials: int,
     return study.best_params, float(study.best_value)
 
 
-def subject_normalize(df: pd.DataFrame, cols: list[str], mode: str) -> pd.DataFrame:
+KEEP_RAW = {"none": (), "eeg_eog": ("eeg_", "eog_")}  # feature prefixes left un-normalized per night
+
+
+def subject_normalize(df: pd.DataFrame, cols: list[str], mode: str, keep_raw: str = "none") -> pd.DataFrame:
     """Z-score each feature within each subject's night.
     night  : whole-night mean/std (uses future epochs: offline only)
     causal : running mean/std over the epochs so far, current included (real-time compatible);
              the first epoch of a night, with no spread yet, becomes 0"""
-    if mode == "none":
+    cols = [c for c in cols if not c.startswith(KEEP_RAW[keep_raw])]  # e.g. keep EEG/EOG absolute amplitude
+    if mode == "none" or not cols:
         return df
     df = df.copy()
     order = df.sort_values(["sid", "epoch"]).index
@@ -178,6 +182,8 @@ def main() -> None:
     ap.add_argument("--min_purity", type=float, default=0.0)
     ap.add_argument("--subject_norm", default="none", choices=["none", "night", "causal"],
                     help="z-score features within each night: whole night (offline) or running (real-time)")
+    ap.add_argument("--norm_keep_raw", default="none", choices=list(KEEP_RAW),
+                    help="eeg_eog: leave every eeg_*/eog_* feature (spectral and amplitude) un-normalized")
     ap.add_argument("--n_jobs", type=int, default=8)
     args = ap.parse_args()
 
@@ -200,8 +206,10 @@ def main() -> None:
 
     feat_all = [c for c in df.columns if c not in NON_FEATURES and c not in meta_cols
                 and not c.endswith("_range") and pd.api.types.is_numeric_dtype(df[c])]
-    df = subject_normalize(df, feat_all, args.subject_norm)  # before lags, so lags are normalized too
-    print(f"subject normalization: {args.subject_norm}", flush=True)
+    df = subject_normalize(df, feat_all, args.subject_norm, args.norm_keep_raw)  # before lags, so lags are too
+    n_norm = 0 if args.subject_norm == "none" else sum(not c.startswith(KEEP_RAW[args.norm_keep_raw]) for c in feat_all)
+    print(f"subject normalization: {args.subject_norm}, kept raw: {args.norm_keep_raw} "
+          f"({n_norm} of {len(feat_all)} features normalized)", flush=True)
     feat_by_channels = {
         "psg": [c for c in feat_all if not c.startswith(WEARABLE_PREFIXES)],
         "psg+wearable": feat_all,
