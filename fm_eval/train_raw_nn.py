@@ -12,8 +12,12 @@ time) and readout:
 
 Training: chunks of --context consecutive epochs (random offsets each pass) so each epoch is encoded
 once per chunk; loss on every position of the chunk. Evaluation uses exactly --context epochs ending
-at each target (fewer at the start of a night). Class-weighted cross-entropy, AdamW, early stopping
-on validation macro-F1. Uses a GPU if one is visible, else CPU.
+at each target (fewer at the start of a night). Class-weighted cross-entropy, AdamW.
+
+Protocol: --inner_frac of the TRAINING subjects are held out for early stopping (the only
+hyperparameter chosen here); the validation subjects are evaluated once, with the final model, and
+printed for comparing runs; test scores go only into results.json, for reporting the runs chosen on
+validation. Uses a GPU if one is visible, else CPU.
 
   python fm_eval/train_raw_nn.py --data_dir /gscratch/stf/yehong/dreamt_raw64 --split_file <split.json> \
       --channels psg --model cnn_lstm --context 10 --depth 4 --readout avg --out_dir fm_eval/out/nn
@@ -159,6 +163,7 @@ def main() -> None:
     ap.add_argument("--batch_epochs", type=int, default=256, help="30 s epochs per training batch")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight_decay", type=float, default=1e-4)
+    ap.add_argument("--inner_frac", type=float, default=0.15, help="share of training subjects held out for early stopping")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--threads", type=int, default=None, help="CPU threads (default: all)")
     args = ap.parse_args()
@@ -177,11 +182,16 @@ def main() -> None:
     t0 = time.time()
     data = {k: load_subjects(Path(args.data_dir), list(map(str, split[f"{k}_subjects"])), args.channels, args.label)
             for k in ("train", "val", "test")}
+    train_sids = sorted(data["train"])
+    n_inner = max(1, int(round(args.inner_frac * len(train_sids))))
+    inner = set(np.random.default_rng(1234).choice(train_sids, size=n_inner, replace=False))  # fixed across runs
+    data["inner"] = {s: data["train"].pop(s) for s in sorted(inner)}
     y_tr = np.concatenate([y[y >= 0] for _, y in data["train"].values()])
     counts = np.bincount(y_tr, minlength=5)
     weights = torch.tensor(counts.sum() / (5 * np.maximum(counts, 1)), dtype=torch.float32, device=device)
     in_ch = next(iter(data["train"].values()))[0].shape[1]
-    print(f"[{tag}] device {device} | subjects train {len(data['train'])} val {len(data['val'])} "
+    print(f"[{tag}] device {device} | subjects train {len(data['train'])} inner(early stop) {len(data['inner'])} "
+          f"val {len(data['val'])} "
           f"test {len(data['test'])} | train epochs {len(y_tr)} | channels {in_ch} | load {time.time() - t0:.0f}s",
           flush=True)
 
@@ -202,13 +212,13 @@ def main() -> None:
             loss.backward()
             opt.step()
             losses.append(loss.item())
-        val = evaluate(net, data["val"], context, device)
-        history.append({"pass": p, "train_loss": float(np.mean(losses)), "val_macro_f1": val["macro_f1"],
+        inner = evaluate(net, data["inner"], context, device)
+        history.append({"pass": p, "train_loss": float(np.mean(losses)), "inner_macro_f1": inner["macro_f1"],
                         "seconds": time.time() - t1})
-        print(f"[{tag}] pass {p:2d} loss {np.mean(losses):.4f} val macro-F1 {val['macro_f1']:.4f} "
+        print(f"[{tag}] pass {p:2d} loss {np.mean(losses):.4f} inner (early-stop) macro-F1 {inner['macro_f1']:.4f} "
               f"({time.time() - t1:.0f}s)", flush=True)
-        if val["macro_f1"] > best:
-            best, bad = val["macro_f1"], 0
+        if inner["macro_f1"] > best:
+            best, bad = inner["macro_f1"], 0
             best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
             torch.save(best_state, out_dir / "best.pt")
         else:
@@ -217,11 +227,13 @@ def main() -> None:
                 break
 
     net.load_state_dict(best_state)
+    val = evaluate(net, data["val"], context, device)
     test = evaluate(net, data["test"], context, device)
-    res = {"args": vars(args), "tag": tag, "best_val_macro_f1": best, "test": test, "history": history}
+    res = {"args": vars(args), "tag": tag, "best_inner_macro_f1": best, "inner_subjects": sorted(inner),
+           "val": val, "test": test, "history": history}
     (out_dir / "results.json").write_text(json.dumps(res, indent=2))
-    print(f"[{tag}] TEST macro-F1 {test['macro_f1']:.4f} kappa {test['kappa']:.4f} "
-          f"per-stage {[round(test[f'f1_{s}'], 3) for s in STAGES]}", flush=True)
+    print(f"[{tag}] best VAL macro-F1 {val['macro_f1']:.4f} kappa {val['kappa']:.4f} "
+          f"per-stage {[round(val[f'f1_{s}'], 3) for s in STAGES]} (test saved in results.json)", flush=True)
 
 
 if __name__ == "__main__":

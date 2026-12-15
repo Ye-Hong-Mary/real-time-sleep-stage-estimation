@@ -10,9 +10,12 @@ Per 30 s epoch e: mean of tokens 6e..6e+5 for each modality, concatenated (4 x 1
 Epochs past the last embedded token (generate_embeddings.py skips the final partial 5 min chunk)
 and epochs labeled Missing are dropped.
 
-Heads (hyperparameters picked on validation subjects, scores reported on test subjects):
+Protocol: hyperparameters by 4-fold subject-grouped CV inside the training subjects; validation
+subjects only for comparing runs (printed); test scores saved in the results JSON for reporting the
+runs chosen on validation.
   linear  standardize + multinomial logistic regression, class-balanced, C in {0.01, 0.1, 1, 10}
-  lgbm    LightGBM, class-balanced, early stopping on validation (pip install --no-compile lightgbm)
+  lgbm    LightGBM, class-balanced; number of trees = mean early-stopping point across the CV folds
+          (pip install --no-compile lightgbm)
 
 Examples
   # run 1c (pretrained) and 1d (random weights: point --emb_dir at that run)
@@ -34,6 +37,7 @@ import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, cohen_kappa_score, confusion_matrix, f1_score
+from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.class_weight import compute_sample_weight
@@ -84,36 +88,42 @@ def scores(y_true, y_pred, n_classes):
     }
 
 
-def fit_linear(Xtr, ytr, Xva, yva, n_classes, seed):
+def fit_linear(X, y, groups, n_classes, seed, n_folds=4):
+    folds = list(GroupKFold(n_splits=n_folds).split(X, y, groups))
     best = None
     for C in [0.01, 0.1, 1.0, 10.0]:
-        clf = make_pipeline(
-            StandardScaler(),
-            LogisticRegression(C=C, class_weight="balanced", max_iter=3000, random_state=seed),
-        )
-        clf.fit(Xtr, ytr)
-        f1 = f1_score(yva, clf.predict(Xva), average="macro", labels=range(n_classes))
-        print(f"  linear C={C:<5} val macro-F1 {f1:.4f}", flush=True)
-        if best is None or f1 > best[0]:
-            best = (f1, C, clf)
-    return best[2], {"C": best[1], "val_macro_f1": float(best[0])}
+        f1s = []
+        for a, b in folds:
+            clf = make_pipeline(StandardScaler(),
+                                LogisticRegression(C=C, class_weight="balanced", max_iter=3000, random_state=seed))
+            clf.fit(X[a], y[a])
+            f1s.append(f1_score(y[b], clf.predict(X[b]), average="macro", labels=range(n_classes)))
+        print(f"  linear C={C:<5} CV macro-F1 {np.mean(f1s):.4f} (+-{np.std(f1s):.4f})", flush=True)
+        if best is None or np.mean(f1s) > best[0]:
+            best = (float(np.mean(f1s)), C)
+    clf = make_pipeline(StandardScaler(),
+                        LogisticRegression(C=best[1], class_weight="balanced", max_iter=3000, random_state=seed))
+    clf.fit(X, y)
+    return clf, {"C": best[1], "cv_macro_f1": best[0]}
 
 
-def fit_lgbm(Xtr, ytr, Xva, yva, n_classes, seed):
+def fit_lgbm(X, y, groups, n_classes, seed, n_folds=4):
     import lightgbm as lgb
 
-    clf = lgb.LGBMClassifier(
-        n_estimators=2000, learning_rate=0.05, num_leaves=31, subsample=0.8, subsample_freq=1,
-        colsample_bytree=0.5, class_weight="balanced", random_state=seed, verbose=-1,
-    )
-    clf.fit(
-        Xtr, ytr, eval_set=[(Xva, yva)],
-        eval_sample_weight=[compute_sample_weight("balanced", yva)],
-        callbacks=[lgb.early_stopping(100, verbose=False)],
-    )
-    f1 = f1_score(yva, clf.predict(Xva), average="macro", labels=range(n_classes))
-    print(f"  lgbm best_iter={clf.best_iteration_} val macro-F1 {f1:.4f}", flush=True)
-    return clf, {"best_iteration": int(clf.best_iteration_), "val_macro_f1": float(f1)}
+    kw = dict(learning_rate=0.05, num_leaves=31, subsample=0.8, subsample_freq=1, colsample_bytree=0.5,
+              class_weight="balanced", random_state=seed, verbose=-1)
+    iters, f1s = [], []
+    for a, b in GroupKFold(n_splits=n_folds).split(X, y, groups):
+        clf = lgb.LGBMClassifier(n_estimators=2000, **kw)
+        clf.fit(X[a], y[a], eval_set=[(X[b], y[b])], eval_sample_weight=[compute_sample_weight("balanced", y[b])],
+                callbacks=[lgb.early_stopping(100, verbose=False)])
+        iters.append(clf.best_iteration_)
+        f1s.append(f1_score(y[b], clf.predict(X[b]), average="macro", labels=range(n_classes)))
+    n_est = int(np.mean(iters))
+    print(f"  lgbm trees per fold {iters} -> {n_est}; CV macro-F1 {np.mean(f1s):.4f} (+-{np.std(f1s):.4f})", flush=True)
+    clf = lgb.LGBMClassifier(n_estimators=n_est, **kw)
+    clf.fit(X, y)
+    return clf, {"n_estimators": n_est, "cv_macro_f1": float(np.mean(f1s))}
 
 
 def main() -> None:
@@ -166,17 +176,18 @@ def main() -> None:
     fitters = {"linear": fit_linear, "lgbm": fit_lgbm}
     for head in args.heads:
         print(f"[{head}]", flush=True)
-        model, chosen = fitters[head](X[tr], y[tr], X[va], y[va], n_classes, args.seed)
+        model, chosen = fitters[head](X[tr], y[tr], sids[tr], n_classes, args.seed)
         pred = model.predict(X[te])
-        res = {"chosen": chosen, "test": scores(y[te], pred, n_classes)}
+        val_scores = scores(y[va], model.predict(X[va]), n_classes)
+        res = {"chosen": chosen, "val": val_scores, "test": scores(y[te], pred, n_classes)}
         results["heads"][head] = res
-        print(f"  TEST macro-F1 {res['test']['macro_f1']:.4f}  kappa {res['test']['kappa']:.4f}  "
-              f"per-class {dict(zip(CLASS_NAMES[args.label], res['test']['per_class_f1']))}", flush=True)
+        print(f"  VAL macro-F1 {val_scores['macro_f1']:.4f}  kappa {val_scores['kappa']:.4f}  "
+              f"per-class {dict(zip(CLASS_NAMES[args.label], val_scores['per_class_f1']))}", flush=True)
         pd.DataFrame({"sid": sids[te], "epoch": epochs[te], "y_true": y[te], "y_pred": pred}).to_csv(
             out_dir / f"pred_{head}_{tag}.csv", index=False)
 
     (out_dir / f"results_{tag}.json").write_text(json.dumps(results, indent=2))
-    print(f"saved {out_dir / f'results_{tag}.json'}")
+    print(f"saved {out_dir / f'results_{tag}.json'} (test scores inside, for final reporting only)")
 
 
 if __name__ == "__main__":
