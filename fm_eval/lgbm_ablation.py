@@ -10,8 +10,13 @@ real-time OK) and centered mode filter (1 past + 1 future epoch, offline only).
 
 Same epochs for every fit: epochs without a valid label are dropped; early epochs whose lags fall
 before the start of the night keep NaN lags (LightGBM handles them), so no rows are lost to history.
-Hyperparameters: the tuned LightGBM params in models/lgb_featured/metadata.json, class-balanced weights,
-trained on train subjects, scored on val and test subjects.
+Hyperparameters: tuned once for the 30 s setup with the same Optuna objective and search space as
+notebook 2.1 (TPE seed 42, median pruner, 4-fold GroupKFold over TRAINING subjects only, balanced
+weights, macro-F1), on the reference configuration psg+wearable / no metadata / no history. Saved to
+<out_dir>/tuned_params.json and reused by all 16 fits (and by re-runs; delete the file to retune).
+Needs: pip install --no-compile optuna
+Compare configurations on validation (printed); test scores are saved in results.csv for reporting the
+configurations chosen on validation, not for choosing between them.
 
   python fm_eval/lgbm_ablation.py --feat_dir /gscratch/stf/yehong/dreamt_features_30s \
       --split_file data/processed/splits/subject_split_seed42_ratio_64_16_20.json \
@@ -73,6 +78,44 @@ def add_lags(df: pd.DataFrame, cols: list[str], lags: tuple[int, ...]) -> tuple[
     return pd.concat([df, out], axis=1), list(new)
 
 
+def tune_params(X: np.ndarray, y: np.ndarray, groups: np.ndarray, n_trials: int, n_jobs: int) -> tuple[dict, float]:
+    """Same objective and search space as objective_lgb in notebooks/2.1-sleepstage_basemodels.ipynb."""
+    import optuna
+    from sklearn.model_selection import GroupKFold
+
+    def objective(trial):
+        params = {
+            "n_estimators": trial.suggest_int("n_estimators", 300, 900),
+            "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.12, log=True),
+            "num_leaves": trial.suggest_int("num_leaves", 16, 96),
+            "max_depth": trial.suggest_categorical("max_depth", [-1, 3, 4, 5, 6, 8]),
+            "min_child_samples": trial.suggest_int("min_child_samples", 10, 60),
+            "subsample": trial.suggest_float("subsample", 0.7, 1.0),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.7, 1.0),
+            "reg_alpha": trial.suggest_float("reg_alpha", 1e-4, 1.0, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 5.0, log=True),
+            "min_split_gain": trial.suggest_float("min_split_gain", 0.0, 1.0),
+        }
+        scores = []
+        for fold, (a, b) in enumerate(GroupKFold(n_splits=4).split(X, y, groups), start=1):
+            m = LGBMClassifier(objective="multiclass", num_class=5, random_state=42, n_jobs=n_jobs, verbosity=-1, **params)
+            m.fit(X[a], y[a], sample_weight=compute_sample_weight("balanced", y[a]))
+            scores.append(f1_score(y[b], m.predict(X[b]), average="macro"))
+            trial.report(float(np.mean(scores)), step=fold)
+            if trial.should_prune():
+                raise optuna.TrialPruned()
+        return float(np.mean(scores))
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=42),
+                                pruner=optuna.pruners.MedianPruner(n_startup_trials=10, n_warmup_steps=2))
+    study.optimize(objective, n_trials=n_trials,
+                   callbacks=[lambda st, t: print(f"  trial {t.number:2d} {t.state.name:8s} "
+                                                  f"CV macro-F1 {t.value if t.value is not None else float('nan'):.4f} "
+                                                  f"(best {st.best_value:.4f})", flush=True)])
+    return study.best_params, float(study.best_value)
+
+
 def mode_filter(y: np.ndarray, past: int, future: int) -> np.ndarray:
     """Most common label in [i-past, i+future]; ties keep the current label."""
     out = y.copy()
@@ -104,7 +147,7 @@ def main() -> None:
     ap.add_argument("--split_file", required=True)
     ap.add_argument("--metadata_csv", required=True, help="processed participant info with the metadata columns")
     ap.add_argument("--config", default=str(REPO / "config" / "sleep-model.yaml"))
-    ap.add_argument("--lgb_params", default=str(REPO / "models" / "lgb_featured" / "metadata.json"))
+    ap.add_argument("--tune_trials", type=int, default=50, help="Optuna trials (notebook 2.1 used 50)")
     ap.add_argument("--out_dir", required=True)
     ap.add_argument("--min_purity", type=float, default=0.0)
     ap.add_argument("--n_jobs", type=int, default=8)
@@ -115,7 +158,6 @@ def main() -> None:
     cfg = yaml.safe_load(Path(args.config).read_text())
     meta_cols = list(cfg["data"]["feature_metadata_cols"])
     sid_col = cfg["data"].get("subject_col_meta", "sid")
-    params = json.loads(Path(args.lgb_params).read_text())["best_params"]
 
     df = pd.concat([pd.read_csv(p) for p in sorted(Path(args.feat_dir).glob("*.csv"))], ignore_index=True)
     df = df[(df["stage5"] >= 0) & (df["purity"] >= args.min_purity)].reset_index(drop=True)
@@ -143,6 +185,22 @@ def main() -> None:
           f"| features psg {len(feat_by_channels['psg'])}, psg+wearable {len(feat_all)}, metadata {len(meta_cols)}",
           flush=True)
 
+    # tune once on the reference configuration, training subjects only
+    tuned_path = out_dir / "tuned_params.json"
+    if tuned_path.exists():
+        tuned = json.loads(tuned_path.read_text())
+        print(f"reusing tuned hyperparameters from {tuned_path} (CV macro-F1 {tuned['cv_macro_f1']:.4f})", flush=True)
+    else:
+        tr = part["train"]
+        X_ref = df.loc[tr, feat_by_channels["psg+wearable"]].to_numpy(dtype=np.float32)
+        print(f"tuning on psg+wearable / no metadata / no history: {args.tune_trials} trials, "
+              f"4-fold GroupKFold over {len(set(sids[tr]))} training subjects", flush=True)
+        best_params, best_cv = tune_params(X_ref, y[tr], sids[tr], args.tune_trials, args.n_jobs)
+        tuned = {"reference": "psg+wearable, no metadata, no history", "cv_macro_f1": best_cv, "params": best_params}
+        tuned_path.write_text(json.dumps(tuned, indent=2))
+        print(f"best CV macro-F1 {best_cv:.4f}  params {best_params}", flush=True)
+    params = tuned["params"]
+
     rows, preds = [], []
     for channels, with_meta, hist in itertools.product(feat_by_channels, [False, True], HISTORY):
         lag_src = [c for c in LAG_FEATURES if c in feat_by_channels[channels]]
@@ -164,20 +222,22 @@ def main() -> None:
             }
             for smoothing, p in variants.items():
                 rows.append({**run, "split": split_name, "smoothing": smoothing, **score(y[m], p)})
-            if split_name == "test":
+            if split_name == "test":  # saved for final reporting only
                 preds.append(pd.DataFrame({**{k: v for k, v in run.items() if k != "n_features"},
                                            "sid": sids[m], "epoch": d.loc[m, "epoch"].to_numpy(),
                                            "y_true": y[m], "y_pred": raw}))
-        last = rows[-3]
-        print(f"{channels:>13} meta={str(with_meta):5} history={hist:>4} | test macro-F1 {last['macro_f1']:.4f} "
-              f"kappa {last['kappa']:.4f} N1 {last['f1_N1']:.3f}", flush=True)
+        v = rows[-6]  # validation, no smoothing
+        print(f"{channels:>13} meta={str(with_meta):5} history={hist:>4} | val macro-F1 {v['macro_f1']:.4f} "
+              f"kappa {v['kappa']:.4f} N1 {v['f1_N1']:.3f}", flush=True)
         pd.DataFrame(rows).to_csv(out_dir / "results.csv", index=False)  # save as we go
 
     pd.concat(preds).to_csv(out_dir / "test_predictions.csv", index=False)
     res = pd.DataFrame(rows)
-    table = res[(res.split == "test") & (res.smoothing == "none")].pivot_table(
-        index=["channels", "metadata"], columns="history", values="macro_f1")[list(HISTORY)]
-    print("\nTest macro-F1, no smoothing (rows: channels x metadata, columns: history)\n", table.round(4))
+    for sm in ("none", "causal_k3", "centered_k3"):
+        table = res[(res.split == "val") & (res.smoothing == sm)].pivot_table(
+            index=["channels", "metadata"], columns="history", values="macro_f1")[list(HISTORY)]
+        print(f"\nValidation macro-F1, smoothing={sm} (rows: channels x metadata, columns: history)\n", table.round(4))
+    print("\nTest scores are in results.csv (split == 'test'): read them only for configurations chosen on validation.")
     print(f"\nsaved {out_dir / 'results.csv'}")
 
 
