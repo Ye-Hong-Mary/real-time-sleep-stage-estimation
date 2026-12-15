@@ -8,6 +8,9 @@ Grid (16 fits):
 Each fit is scored three ways: raw predictions, causal mode filter (current + 2 past epochs,
 real-time OK) and centered mode filter (1 past + 1 future epoch, offline only).
 
+Optional --subject_norm night|causal z-scores every feature within each subject's night (metadata
+excluded) before lags are built; use a separate --out_dir per mode so tuning reruns for it.
+
 Same epochs for every fit: epochs without a valid label are dropped; early epochs whose lags fall
 before the start of the night keep NaN lags (LightGBM handles them), so no rows are lost to history.
 Hyperparameters: tuned once for the 30 s setup with the same Optuna objective and search space as
@@ -116,6 +119,29 @@ def tune_params(X: np.ndarray, y: np.ndarray, groups: np.ndarray, n_trials: int,
     return study.best_params, float(study.best_value)
 
 
+def subject_normalize(df: pd.DataFrame, cols: list[str], mode: str) -> pd.DataFrame:
+    """Z-score each feature within each subject's night.
+    night  : whole-night mean/std (uses future epochs: offline only)
+    causal : running mean/std over the epochs so far, current included (real-time compatible);
+             the first epoch of a night, with no spread yet, becomes 0"""
+    if mode == "none":
+        return df
+    df = df.copy()
+    order = df.sort_values(["sid", "epoch"]).index
+    g = df.loc[order].groupby("sid", sort=False)[cols]
+    if mode == "night":
+        mu, sd = g.transform("mean"), g.transform("std")
+    elif mode == "causal":
+        mu = g.expanding().mean().reset_index(level=0, drop=True)
+        sd = g.expanding().std().reset_index(level=0, drop=True)
+    else:
+        raise ValueError(mode)
+    mu, sd = mu.reindex(df.index), sd.reindex(df.index)
+    sd = sd.where(sd > 0).fillna(1.0)
+    df[cols] = (df[cols] - mu) / sd
+    return df
+
+
 def mode_filter(y: np.ndarray, past: int, future: int) -> np.ndarray:
     """Most common label in [i-past, i+future]; ties keep the current label."""
     out = y.copy()
@@ -150,6 +176,8 @@ def main() -> None:
     ap.add_argument("--tune_trials", type=int, default=50, help="Optuna trials (notebook 2.1 used 50)")
     ap.add_argument("--out_dir", required=True)
     ap.add_argument("--min_purity", type=float, default=0.0)
+    ap.add_argument("--subject_norm", default="none", choices=["none", "night", "causal"],
+                    help="z-score features within each night: whole night (offline) or running (real-time)")
     ap.add_argument("--n_jobs", type=int, default=8)
     args = ap.parse_args()
 
@@ -172,6 +200,8 @@ def main() -> None:
 
     feat_all = [c for c in df.columns if c not in NON_FEATURES and c not in meta_cols
                 and not c.endswith("_range") and pd.api.types.is_numeric_dtype(df[c])]
+    df = subject_normalize(df, feat_all, args.subject_norm)  # before lags, so lags are normalized too
+    print(f"subject normalization: {args.subject_norm}", flush=True)
     feat_by_channels = {
         "psg": [c for c in feat_all if not c.startswith(WEARABLE_PREFIXES)],
         "psg+wearable": feat_all,
